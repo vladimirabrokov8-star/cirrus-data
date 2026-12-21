@@ -1,0 +1,259 @@
+name: hillshade
+
+# Builds the world mountain shadows for Seat 14A (zoom 5-8, WebP, land only)
+# from Terrain Tiles on AWS and publishes them as the release "hillshade-v1",
+# which the app reads with range requests (maps.hillshadeUrl). Not marked
+# latest, so releases/latest keeps pointing at the map data (index.json).
+# Copy of tools/data-repo/hillshade.yml in seat14a-android; the build script
+# below is tools/hillshade/build.py from there.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h /
+
+      - name: Python packages
+        run: python3 -m pip install --quiet numpy pillow pmtiles
+
+      - name: Build script
+        run: |
+          mkdir -p "$RUNNER_TEMP/hs"
+          cat > "$RUNNER_TEMP/hs/build.py" <<'PY'
+          #!/usr/bin/env python3
+          """Builds the world hillshade (shaded relief) that the app downloads along a route.
+
+          Usage: build.py <cache_dir> <out.pmtiles>
+          env: MINZOOM (5), MAXZOOM (8), THREADS (24), BLUR (0.5),
+               BBOX "minlon,minlat,maxlon,maxlat" (default: whole world; a box is for tests)
+
+          Source: Terrain Tiles on AWS (terrarium PNG, s3://elevation-tiles-prod, no key).
+          Sources inside are public domain (SRTM, GMTED2010, ETOPO1, 3DEP) or open
+          licences that allow commercial use with attribution (EU-DEM, Kartverket,
+          Geoscience Australia, LINZ, Canada OGL, INEGI, UK OGL, ArcticDEM); the full
+          attribution list is in lib/widgets/credit_info.dart and the About screen.
+
+          Output tiles are 256 px WebP: black, with the shadow strength in the alpha
+          channel; flat ground, sunlit slopes and the sea are transparent. Shadows
+          only, because a second (light) channel doubled the size for little gain on
+          the light map; the dark map lightens the same tiles (raster-brightness-min).
+          The elevation is smoothed a little (BLUR px) before shading: fine noise is
+          invisible from 10 km up and costs bytes. Only tiles over land are written
+          (children of sea tiles are never fetched): about 9 KB a tile, 2 MB a route.
+          """
+          import io
+          import math
+          import os
+          import sys
+          import time
+          import urllib.request
+          from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+
+          import numpy as np
+          from PIL import Image
+          from pmtiles.tile import zxy_to_tileid, TileType, Compression
+          from pmtiles.writer import Writer
+
+          CACHE = sys.argv[1]
+          OUT = sys.argv[2]
+          MINZ = int(os.environ.get("MINZOOM", "5"))
+          MAXZ = int(os.environ.get("MAXZOOM", "8"))
+          THREADS = int(os.environ.get("THREADS", "24"))
+          BBOX = [float(v) for v in os.environ["BBOX"].split(",")] if os.environ.get("BBOX") else None
+          SRC = "https://elevation-tiles-prod.s3.amazonaws.com/terrarium/{z}/{x}/{y}.png"
+          UA = "Seat14A-build/1.0 (+https://github.com/vladimirabrokov8-star/seat14a-android)"
+          # vertical exaggeration per zoom: low zooms need more to show ranges at all
+          EXAG = {5: 5.0, 6: 3.6, 7: 2.6, 8: 1.9, 9: 1.5, 10: 1.3}
+          AZ, ALT = math.radians(315), math.radians(45)
+          SHADOW_MAX = 225  # alpha at full shadow
+          BLUR = float(os.environ.get("BLUR", "0.5"))
+          os.makedirs(CACHE, exist_ok=True)
+
+
+          def path(z, x, y):
+              return os.path.join(CACHE, str(z), str(x), f"{y}.png")
+
+
+          def fetch(c):
+              z, x, y = c
+              p = path(z, x, y)
+              if os.path.exists(p) and os.path.getsize(p) > 0:
+                  return c
+              os.makedirs(os.path.dirname(p), exist_ok=True)
+              for i in range(5):
+                  try:
+                      req = urllib.request.Request(SRC.format(z=z, x=x, y=y), headers={"User-Agent": UA})
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          data = r.read()
+                      with open(p + ".tmp", "wb") as f:
+                          f.write(data)
+                      os.replace(p + ".tmp", p)
+                      return c
+                  except Exception:
+                      time.sleep(2 ** i)
+              raise RuntimeError(f"fetch failed {c}")
+
+
+          def elev(z, x, y):
+              n = 1 << z
+              x %= n
+              if y < 0 or y >= n:
+                  return None
+              p = path(z, x, y)
+              if not os.path.exists(p):
+                  return None
+              a = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32)
+              return a[..., 0] * 256 + a[..., 1] + a[..., 2] / 256 - 32768
+
+
+          def in_bbox(z, x, y):
+              if not BBOX:
+                  return True
+              n = 1 << z
+              lon0, lon1 = x / n * 360 - 180, (x + 1) / n * 360 - 180
+              lat1 = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / n))))
+              lat0 = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + 1) / n))))
+              return lon1 >= BBOX[0] and lon0 <= BBOX[2] and lat1 >= BBOX[1] and lat0 <= BBOX[3]
+
+
+          def shade_block(args):
+              """Hillshade of a block of tiles (x0..x0+n-1, y0..y0+n-1) at zoom z.
+              The block is padded with one tile ring so tile edges have neighbours."""
+              z, x0, y0, n, wanted = args
+              S = 256
+              m = np.zeros(((n + 2) * S, (n + 2) * S), dtype=np.float32)
+              have = np.zeros((n + 2, n + 2), dtype=bool)
+              for j in range(-1, n + 1):
+                  for i in range(-1, n + 1):
+                      e = elev(z, x0 + i, y0 + j)
+                      if e is not None:
+                          m[(j + 1) * S:(j + 2) * S, (i + 1) * S:(i + 2) * S] = e
+                          have[j + 1, i + 1] = True
+              # missing neighbours: copy the nearest edge (flat continuation, no fake cliff)
+              for j in range(n + 2):
+                  for i in range(n + 2):
+                      if not have[j, i]:
+                          jj, ii = min(max(j, 1), n), min(max(i, 1), n)
+                          m[j * S:(j + 1) * S, i * S:(i + 1) * S] = m[jj * S:(jj + 1) * S, ii * S:(ii + 1) * S]
+              sea = m <= 0
+              if BLUR > 0:
+                  r = int(BLUR * 3) + 1
+                  k = np.exp(-0.5 * (np.arange(-r, r + 1) / BLUR) ** 2)
+                  k /= k.sum()
+                  m = np.apply_along_axis(lambda v: np.convolve(np.pad(v, r, mode="edge"), k, "valid"), 1, m)
+                  m = np.apply_along_axis(lambda v: np.convolve(np.pad(v, r, mode="edge"), k, "valid"), 0, m).astype(np.float32)
+              # metres per pixel by row (Web Mercator is conformal: same in x and y)
+              world = 2 * math.pi * 6378137.0
+              rows = np.arange(m.shape[0], dtype=np.float64) + 0.5 + (y0 - 1) * S
+              lat = np.arctan(np.sinh(math.pi * (1 - 2 * rows / (S * (1 << z)))))
+              px = (world * np.cos(lat) / (S * (1 << z))).astype(np.float32)[:, None]
+              zz = m * EXAG.get(z, 1.0)
+              dzdx = (np.roll(zz, -1, 1) - np.roll(zz, 1, 1)) / (2 * px)
+              dzdy = (np.roll(zz, 1, 0) - np.roll(zz, -1, 0)) / (2 * px)  # north is up
+              slope = np.arctan(np.hypot(dzdx, dzdy))
+              aspect = np.arctan2(dzdy, -dzdx)
+              hs = np.sin(ALT) * np.cos(slope) + np.cos(ALT) * np.sin(slope) * np.cos(AZ - aspect)
+              flat = math.sin(ALT)
+              d = hs - flat
+              a = np.clip(-d / flat, 0, 1) ** 0.75 * SHADOW_MAX
+              a[sea] = 0
+              black = np.zeros((S, S), dtype=np.uint8)
+              out = []
+              for j in range(n):
+                  for i in range(n):
+                      if (x0 + i, y0 + j) not in wanted:
+                          continue
+                      sl = np.s_[(j + 1) * S:(j + 2) * S, (i + 1) * S:(i + 2) * S]
+                      al = a[sl].astype(np.uint8)
+                      if al.max() < 6:
+                          continue
+                      rgba = np.dstack([black, black, black, al])
+                      b = io.BytesIO()
+                      Image.fromarray(rgba, "RGBA").save(b, "WEBP", quality=30, alpha_quality=50, method=6)
+                      out.append(((z, x0 + i, y0 + j), b.getvalue()))
+              return out
+
+
+          def main():
+              t0 = time.time()
+              land = None  # tiles of the previous zoom that have land
+              tiles = {}
+              for z in range(MINZ, MAXZ + 1):
+                  n = 1 << z
+                  if land is None:
+                      cand = [(z, x, y) for x in range(n) for y in range(n) if in_bbox(z, x, y)]
+                  else:
+                      cand = [(z, 2 * x + dx, 2 * y + dy) for (x, y) in land for dx in (0, 1) for dy in (0, 1)]
+                  # neighbours for edge padding are fetched too (one ring)
+                  need = set(cand)
+                  for (_, x, y) in cand:
+                      for dx in (-1, 0, 1):
+                          for dy in (-1, 0, 1):
+                              if 0 <= y + dy < n:
+                                  need.add((z, (x + dx) % n, y + dy))
+                  with ThreadPoolExecutor(THREADS) as ex:
+                      for k, _ in enumerate(ex.map(fetch, sorted(need))):
+                          if k % 2000 == 0:
+                              print(f"z{z} fetch {k}/{len(need)} {time.time() - t0:.0f}s", flush=True)
+                  # land test for the next zoom
+                  land = set()
+                  for (_, x, y) in cand:
+                      e = elev(z, x, y)
+                      if e is not None and e.max() > 0:
+                          land.add((x, y))
+                  wanted = {(x, y) for (_, x, y) in cand}
+                  # blocks of up to 8x8 tiles
+                  bs = min(8, n)
+                  blocks = {}
+                  for (x, y) in wanted:
+                      blocks.setdefault((x // bs * bs, y // bs * bs), set()).add((x, y))
+                  jobs = [(z, bx, by, bs, ws) for (bx, by), ws in blocks.items()]
+                  with ProcessPoolExecutor(os.cpu_count()) as ex:
+                      for res in ex.map(shade_block, jobs, chunksize=4):
+                          for c, data in res:
+                              tiles[c] = data
+                  sz = sum(len(d) for c, d in tiles.items() if c[0] == z)
+                  print(f"z{z}: {len(cand)} candidates, {len(land)} with land, "
+                        f"{sum(1 for c in tiles if c[0] == z)} tiles, {sz / 1e6:.1f} MB, {time.time() - t0:.0f}s", flush=True)
+
+              with open(OUT, "wb") as f:
+                  w = Writer(f)
+                  for c in sorted(tiles, key=lambda c: zxy_to_tileid(*c)):
+                      w.write_tile(zxy_to_tileid(*c), tiles[c])
+                  w.finalize(
+                      {"tile_type": TileType.WEBP, "tile_compression": Compression.NONE,
+                       "min_zoom": MINZ, "max_zoom": MAXZ,
+                       "min_lon_e7": -1800000000, "min_lat_e7": -850511287, "max_lon_e7": 1800000000, "max_lat_e7": 850511287,
+                       "center_zoom": MINZ, "center_lon_e7": 0, "center_lat_e7": 0},
+                      {"name": "seat14a-hillshade", "format": "webp", "type": "overlay",
+                       "attribution": "Terrain Tiles (AWS Open Data): USGS SRTM, GMTED2010, 3DEP; NOAA ETOPO1; "
+                                      "Copernicus EU-DEM; © Kartverket; © Geoscience Australia; © LINZ; "
+                                      "Open Government Licence – Canada; INEGI; © Environment Agency; ArcticDEM"},
+                  )
+              print(f"wrote {OUT}: {len(tiles)} tiles, {os.path.getsize(OUT) / 1e6:.1f} MB, {time.time() - t0:.0f}s")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Build z5-8
+        run: MINZOOM=5 MAXZOOM=8 THREADS=32 python3 "$RUNNER_TEMP/hs/build.py" "$RUNNER_TEMP/terrarium" hillshade-z5-8.pmtiles | grep -v fetch
+
+      - name: Publish release hillshade-v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete hillshade-v1 -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create hillshade-v1 hillshade-z5-8.pmtiles -R "$GITHUB_REPOSITORY" \
+            --title "Hillshade z5-8 (mountain shadows)" --prerelease --latest=false \
+            --notes "World mountain shadows for Seat 14A, zoom 5-8, 256 px WebP (black, shadow in alpha), land only. Source: Terrain Tiles on AWS. Attribution: SRTM, GMTED2010 and 3DEP terrain data courtesy of the U.S. Geological Survey; ETOPO1: U.S. NOAA; Europe: produced using Copernicus data and information funded by the European Union - EU-DEM layers; Norway © Kartverket; Australia © Commonwealth of Australia (Geoscience Australia) 2017; New Zealand © LINZ; Canada: Open Government Licence – Canada; Mexico: INEGI, Continental relief, 2016; UK © Environment Agency 2015; Austria © offene Daten Österreichs; ArcticDEM: DigitalGlobe imagery, NSF awards 1043681, 1559691, 1542736."
