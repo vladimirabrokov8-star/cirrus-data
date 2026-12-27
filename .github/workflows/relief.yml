@@ -1,0 +1,96 @@
+name: relief
+
+# Relief and satellite pictures of the whole world for the 3D flight of Seat 14A
+# (relief/world.py). Published as the release "relief-v1": parts of at most
+# ~1.5 GB each plus relief.json, which says which part holds which tiles. The
+# app reads them with range requests (maps.reliefUrl in seat14a-android).
+# Not marked latest, so releases/latest keeps pointing at the map data.
+# Sentinel-2 cloudless 2016 by EOX (CC BY 4.0); Terrain Tiles on AWS.
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Build only these parts (comma-separated names from the plan); empty = all"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  TAG: relief-v1
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install --quiet pmtiles shapely
+      - id: plan
+        run: |
+          python3 relief/world.py plan plan | tee plan.log
+          names=$(tail -1 plan.log)
+          if [ -n "${{ inputs.only }}" ]; then
+            names=$(python3 -c "import json,sys; a=json.loads(sys.argv[1]); o=sys.argv[2].split(','); print(json.dumps([n for n in a if n in o]))" "$names" "${{ inputs.only }}")
+          fi
+          echo "shards=$names" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan
+          path: plan/plan.json
+          retention-days: 7
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --latest=false \
+            --title "Relief and satellite pictures of the world (3D flight)" \
+            --notes "Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016 & 2017), CC BY 4.0. Elevation: Terrain Tiles on AWS (USGS, NOAA, Copernicus EU-DEM and others). Parts and relief.json: relief/world.py."
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install --quiet numpy pillow scipy pmtiles
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+          path: plan
+      - name: Build ${{ matrix.shard }}
+        env:
+          THREADS: ${{ startsWith(matrix.shard, 'sat') && '10' || '20' }}
+        run: python3 relief/world.py build plan/plan.json "${{ matrix.shard }}" out
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "out/${{ matrix.shard }}.pmtiles" --clobber
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+          path: plan
+      - name: relief.json (only once every part is there)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 relief/world.py manifest plan/plan.json out
+          have=$(gh release view "$TAG" --json assets -q '.assets[].name')
+          for n in $(python3 -c "import json; print(' '.join(s['name'] for s in json.load(open('plan/plan.json'))['shards']))"); do
+            echo "$have" | grep -qx "$n.pmtiles" || { echo "::error::$n.pmtiles is missing"; exit 1; }
+          done
+          gh release upload "$TAG" out/relief.json --clobber
