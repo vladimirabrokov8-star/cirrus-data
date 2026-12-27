@@ -293,6 +293,7 @@ def manifest(plan_path, out_dir):
     m = {"version": 1, "routes": ["*"], "files": files,
          "attribution": {"sat": "Sentinel-2 cloudless 2016 by EOX, CC BY 4.0 (contains modified Copernicus Sentinel data 2016 & 2017)",
                          "dem": "Terrain Tiles (AWS Open Data)"}}
+    os.makedirs(out_dir, exist_ok=True)
     json.dump(m, open(os.path.join(out_dir, "relief.json"), "w"), separators=(",", ":"))
     log("relief.json", {k: len(v) for k, v in files.items()})
 
