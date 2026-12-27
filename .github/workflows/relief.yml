@@ -13,6 +13,10 @@ on:
         description: "Build only these parts (comma-separated names from the plan); empty = all"
         required: false
         default: ""
+      manifest_only:
+        description: "Only write relief.json (the parts are already in the release)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -52,6 +56,7 @@ jobs:
 
   build:
     needs: plan
+    if: ${{ !inputs.manifest_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -76,7 +81,8 @@ jobs:
         run: gh release upload "$TAG" "out/${{ matrix.shard }}.pmtiles" --clobber
 
   manifest:
-    needs: build
+    needs: [plan, build]
+    if: ${{ always() && needs.plan.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
