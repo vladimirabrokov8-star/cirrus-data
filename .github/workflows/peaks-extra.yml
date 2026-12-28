@@ -1,0 +1,29 @@
+name: peaks-extra
+
+# More mountains for Seat 14A (places/peaks.py): summits, hills and volcanoes of
+# 500 m and more from Wikidata (CC0) with names in the app's languages
+# (places/labels.py). Release "peaks-extra-v1"; seat14a-android copies the file
+# into server/data.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mountains
+        run: python3 places/peaks.py out
+      - name: Names in the app's languages
+        run: python3 places/labels.py out/peaks_extra.json out/peaks_extra.json
+      - name: Release
+        run: |
+          gh release view peaks-extra-v1 >/dev/null 2>&1 || gh release create peaks-extra-v1 --prerelease --latest=false \
+            --title "More mountains (Wikidata)" --notes "Summits, hills and volcanoes of 500 m and more with a Wikipedia article, names in the app's languages. Wikidata, CC0. places/peaks.py, places/labels.py."
+          gh release upload peaks-extra-v1 out/peaks_extra.json --clobber
