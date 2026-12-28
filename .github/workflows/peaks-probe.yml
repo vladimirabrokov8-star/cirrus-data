@@ -11,7 +11,7 @@ jobs:
       - name: Probe
         run: |
           python3 - <<'PY'
-          import time, re
+          import time, re, sys; sys.argv = ["x", "out"]
           src = open("places/peaks.py").read()
           head = src.split("best = {}")[0]
           exec(head)
