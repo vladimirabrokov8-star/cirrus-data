@@ -1,10 +1,16 @@
 name: places-extra
 
 # More places for island and sea routes of Seat 14A (places/extra.py): towns of
-# island countries and islands, from Wikidata (CC0). Release "places-extra-v1";
+# island countries and islands, from Wikidata (CC0), with their names in the
+# app's languages (places/labels.py). Release "places-extra-v1";
 # seat14a-android copies the file into server/data.
 on:
   workflow_dispatch:
+    inputs:
+      labels_only:
+        description: "Only add the names to the places already in the release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -12,14 +18,21 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - run: python3 places/extra.py out
+      - name: Places
+        if: ${{ !inputs.labels_only }}
+        run: python3 places/extra.py out
+      - name: Places already in the release
+        if: ${{ inputs.labels_only }}
+        run: mkdir -p out && gh release download places-extra-v1 -p places_extra.json -D out --clobber
+      - name: Names in the app's languages
+        run: python3 places/labels.py out/places_extra.json out/places_extra.json
       - name: Release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           gh release view places-extra-v1 >/dev/null 2>&1 || gh release create places-extra-v1 --prerelease --latest=false \
-            --title "More places for island routes (Wikidata)" --notes "Towns of island countries and islands with a photo and an English Wikipedia article. Wikidata, CC0. places/extra.py."
+            --title "More places for island routes (Wikidata)" --notes "Towns of island countries and islands with a photo and an English Wikipedia article, names in the app's languages. Wikidata, CC0. places/extra.py, places/labels.py."
           gh release upload places-extra-v1 out/places_extra.json --clobber
