@@ -1,0 +1,25 @@
+name: places-extra
+
+# More places for island and sea routes of Seat 14A (places/extra.py): towns of
+# island countries and islands, from Wikidata (CC0). Release "places-extra-v1";
+# seat14a-android copies the file into server/data.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 places/extra.py out
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view places-extra-v1 >/dev/null 2>&1 || gh release create places-extra-v1 --prerelease --latest=false \
+            --title "More places for island routes (Wikidata)" --notes "Towns of island countries and islands with a photo and an English Wikipedia article. Wikidata, CC0. places/extra.py."
+          gh release upload places-extra-v1 out/places_extra.json --clobber
